@@ -320,13 +320,15 @@ mod tests {
     #[test]
     fn version_status_fresh_cache_reports_latest() {
         let home = temp_home("fresh");
-        write_cache_json(&home, "3.17.2", 60);
+        // 用常量本身当缓存值：断言与「当前常量是多少」解耦，升版本不会把这条测试冲掉
+        let constant = crate::quota::CLIENT_APP_VERSION;
+        write_cache_json(&home, constant, 60);
         let s = version_status(&home);
         assert!(!s.stale);
-        assert_eq!(s.latest.as_deref(), Some("3.17.2"));
+        assert_eq!(s.latest.as_deref(), Some(constant));
         // latest 就是缓存值；reported 取三层来源的最大值，只保证不低于它
-        assert!(crate::quota::version_ge(&s.reported, "3.17.2"), "reported {}", s.reported);
-        assert!(!s.constant_behind, "常量已升到 3.17.2，不应落后");
+        assert!(crate::quota::version_ge(&s.reported, constant), "reported {}", s.reported);
+        assert!(!s.constant_behind, "常量已升到 {constant}，不应落后");
         assert!(s.cache_age_secs.unwrap() >= 60);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -338,7 +340,11 @@ mod tests {
         write_cache_json(&home, "99.0.0", 10);
         let s = version_status(&home);
         assert_eq!(s.reported, "99.0.0", "上报取 max(常量, 缓存)");
-        assert!(s.constant_behind, "常量 3.17.2 < 99.0.0，必须标记落后");
+        assert!(
+            s.constant_behind,
+            "缓存 99.0.0 高于常量 {}，必须标记落后",
+            crate::quota::CLIENT_APP_VERSION
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -366,7 +372,10 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         refresh_cache(&dir);
         let v = cached_latest(&dir).expect("changelog fetch failed");
-        assert!(v.starts_with("3."), "unexpected version: {v}");
+        assert!(
+            v.split('.').all(|p| p.chars().all(|c| c.is_ascii_digit())),
+            "unexpected version: {v}"
+        );
         println!("latest changelog version: {v}");
     }
 }

@@ -1,5 +1,46 @@
 # 更新日志
 
+## v1.8.6-Z.EMAIL（2026-11-27）
+
+### 加固：反代的流式、调度与状态（工作区里 11-21 完成、一直没发的改动）
+
+- **SSE 按事件分帧**：新增 `Utf8Decoder` 与 `parse_sse_event`，按事件边界切、跨包的多字节字符（中文、emoji）不再被切坏。
+- **先探到正文再交给客户端**：`SseProbe` 在响应头交出去之前先读上游流，看到第一段真正的正文才放行；空流、立刻断流、SSE `error` 事件都算没接上，换账号重试。1.8.3 的静默重试只覆盖了 OpenAI 那条路，现在 Anthropic 直通路径也一样。
+- **座位等待不再空转**：`wait_notified()` 把「先检查再睡固定时长」换成 notified future，错过唤醒不会再睡满整个超时；停网关走 `stop_async`，退出时不会因为还在等座位而卡住。
+- **每分钟预算按租约退**：`note_lease(key, kind, started_at)` 用这一次的起始时刻精确退回那一笔（以前按 FIFO 猜，同账号并发时会退错笔）；被拒的尝试只按 `edge_ms` 让座位休息，不按风控的 `risk_ms` 罚。
+- **`rpm` 不再被「已经耗尽的账号」放大**：座位数只数还能发的账号；运行中改 limits 会立刻重算生效并发。
+- **`/healthz` 不带 token 只回聚合**：账号名、套餐、额度结构要带 `Authorization` 才给，局域网模式下不会整份裸奔；`gateway status` 带 token 拉活实例的实时统计（`running / served / refused / limits / resting / targets`），不再只是「这个进程里有没有」。
+- **CORS 预检**：`OPTIONS` 回 204 并带 `Access-Control-Allow-*`，浏览器里的客户端也能直连。
+- **「允许 WSL / 局域网访问」改成一次调用**：新增 `gateway set-host` / `gateway_set_host`，后端校验并落盘 host，正在跑就优雅重启到新地址；失败时前端从后端回读状态，不再假装切成功。
+- **Start Plan 账号不再被 `enabled: false` 挡在池外**：账号常是先保存、之后才在 Z·SWITCH 里领到 Start Plan，快照里的 `enabled` 仍是 false，以前直接丢弃；现在只要 JWT 可用就保留（排序里 `enabled: true` 仍优先）。同一账号的不同套餐也不再互相吞掉。
+- **上游错误响应边收边截**：坏上游吐超大响应时不会先把内存吃满。
+- 新增测试 400 余行（`tests/gateway_stream.rs` 10 项、`tests/gateway_host.rs` 3 项、`tests/gateway.rs` 若干），全量 `cargo test` 通过：31 lib + 24 gateway + 10 stream + 3 host + 22 claim。
+
+### 更新：内置 ZCode 版本跟到 4.0.0
+
+- **常量 `3.17.2` → `4.0.0`**：`quota.rs` 的 `CLIENT_APP_VERSION`（活动、配置、注册都按 `X-ZCode-App-Version` 下发，版本头落后会被服务端过滤）与反代 `gateway/dress.rs` 的 `APP_VERSION`（上游请求外壳里硬编码，不走探测）。没装 ZCode 的机器以前只能报 3.17.2，现在报 4.0.0。
+- **安装包内置快照 `3.18.2` → `4.0.0`**（`src-tauri/resources/known-latest.json`，只在拿不到 changelog 时兜底，这次一并更新）。
+- **界面不再提示「内置版本落后」**：装了 ZCode 4.0.0 的机器，合成版本（探测 / 快照 / 缓存取最大）本来就是 4.0.0，但常量低于它时活动弹框仍会插一行 `act.diagBehind` 提醒、启动时也会弹一次「内置版本落后」的 toast；现在两边一致，这两处都不再出现。
+- **请求外壳与 4.0.0 对齐**：`User-Agent: ZCode/4.0.0 ai-sdk/anthropic/3.0.81`（4.0.0 的 `resources/glm/zcode.cjs` 里 SDK 常量仍是 `oaa="3.0.81"`，后缀不动）、`X-ZCode-App-Version: 4.0.0`、`X-Platform: win32-x64`、`X-Os-Category: windows`、`X-Title: Z Code@electron`，与官方客户端的 `buildZCodeSourceHeadersFromContext` 逐项一致。
+- **测试去耦**：`changelog.rs` 里三处把 `3.x` 写死的断言改成引用 `CLIENT_APP_VERSION` / 只校验「各段是数字」，以后抬版本不用再改测试。
+
+### 说明：领取页为空不等于版本头被拒
+
+10 个账号逐条实测（`--cli claim-preview`、`--cli claim-raw --only marketing`）：
+
+- `GET /api/v1/marketing/touch?seq=0` → `200`，`{"code":0,"data":{"deliveries":[]},"msg":""}`，**服务端就是没有可领活动**；
+- `GET /api/v1/zcode-plan/billing/preview` → `200`、0 条；
+- 原始响应里没有任何版本或风控错误码（不是 `3012`、不是 4xx）；
+- 同一个账号 `7f893d84` 在历史日志（`%LOCALAPPDATA%\com.zswitch.app\logs\oauth.log`）里最后一次拿到活动是 **11-21**，当时上报的版本还是 3.18.2（`marketing=200/0/1 plans=1`）。
+
+结论：这次更新解决「内置版本落后」这个隐患和界面提示；**当前活动为空是服务端没下发**，等官方再上新活动，用 4.0.0 的版本头即可正常拿到。
+
+### 未做：4.0.0 的新通道
+
+4.0.0 客户端新增了 `off-peak`（错峰票）与 `highspeed`（高速通道）两条链路——`/api/v1/off-peak/ticket{,/availability,/status,/<id>/settle}`、`/api/v1/off-peak/anthropic/v1/messages`、`/api/v1/highspeed{,/draw}`，以及 `/api/v1/coding-plan/reset`。本版只对齐版本与请求头，没有实现这两条通道；账号切换、额度、领取三条主链路不受影响。
+
+---
+
 ## v1.8.5-Z.EMAIL（2026-11-14）
 
 ### 修复：多账号没被用起来，并行两个任务就断
