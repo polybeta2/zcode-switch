@@ -168,12 +168,17 @@ pub enum Ready {
 pub struct Lease {
     pool: Arc<Pool>,
     key: String,
+    started_at: Instant,
     released: bool,
 }
 
 impl Lease {
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    pub fn started_at(&self) -> Instant {
+        self.started_at
     }
 
     pub fn release(&mut self) {
@@ -231,9 +236,10 @@ impl Pool {
         })
     }
 
-    /// global 是整机同时在飞的请求上限。
+    /// global 是整机同时在飞的请求上限。默认 1（保护出口 IP），若用户显式调高了每账号并发则同步放宽。
     fn global(&self) -> usize {
-        self.opts.global_inflight.max(1)
+        let live_inflight = self.live.read().unwrap_or_else(|e| e.into_inner()).inflight.max(1);
+        self.opts.global_inflight.max(live_inflight).max(1)
     }
 
     /// touch 给每个目标建座位表，让 /healthz 一上来就能报全量。
@@ -271,13 +277,22 @@ impl Pool {
         // 不是按账号：多开账号不会让并发变大，只会撞 429。所以真正的并发闸门在这里，
         // 超出的请求在本地排队。ZCODE_SWITCH_GW_CONCURRENCY 可以改这个数。
         if inner.flying >= self.global() {
-            return Ready::Wait(Duration::from_millis(50));
+            return Ready::Wait(Duration::from_millis(500));
         }
         // 每分钟的总量：超了就让等，而不是硬发。工作账和到达账各一道闸。
-        // rpm 是「每个账号」的预算，整机的预算按能用的账号数放大——否则 10 个账号也
-        // 只有 12 次/分钟，等于只养活了半个账号。
+        // rpm 是「每个账号」的预算，只按当前未休眠且未排除的可用账号数放大——否则 9 个号耗尽后
+        // 剩下的 1 个号会被允许跑 10 倍速率。
         let live = *self.live.read().unwrap_or_else(|e| e.into_inner());
-        let seats = targets.len().max(1);
+        let seats = targets
+            .iter()
+            .filter(|t| {
+                !exclude.contains(&t.key)
+                    && !inner.slots.get(&t.key).is_some_and(|s| {
+                        s.rest_until.is_some_and(|u| u > now && s.rest_kind != "broken")
+                    })
+            })
+            .count()
+            .max(1);
         let window = Duration::from_secs(60);
         inner.starts.retain(|t| now.duration_since(*t) < window);
         inner.arrivals.retain(|t| now.duration_since(*t) < window);
@@ -372,6 +387,7 @@ impl Pool {
             return Ready::Lease(Lease {
                 pool: Arc::clone(self),
                 key,
+                started_at: now,
                 released: false,
             });
         }
@@ -386,15 +402,27 @@ impl Pool {
         targets.iter().filter(|t| !exclude.contains(&t.key)).count()
     }
 
-    /// 等一个座位。释放时 notify，或者到点自己醒。返回 false 表示 pool 已经没人
-    /// 会在短时间内放座（调用方不必真的睡满）。
-    pub async fn wait(&self, d: Duration) {
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.ready.notified()
+    }
+
+    pub async fn wait_notified(
+        &self,
+        notified: impl std::future::Future<Output = ()>,
+        d: Duration,
+    ) {
         let sleeper = tokio::time::sleep(d);
         tokio::pin!(sleeper);
+        tokio::pin!(notified);
         tokio::select! {
-            _ = self.ready.notified() => {}
+            _ = notified => {}
             _ = &mut sleeper => {}
         }
+    }
+
+    /// 等一个座位。释放时 notify，或者到点自己醒。
+    pub async fn wait(&self, d: Duration) {
+        self.wait_notified(self.ready.notified(), d).await;
     }
 
     fn release(&self, key: &str) {
@@ -410,6 +438,15 @@ impl Pool {
 
     /// note 记下一次请求的结局。kind 是 server 判出来的类别。
     pub fn note(&self, key: &str, kind: &str) {
+        self.note_inner(key, kind, None);
+    }
+
+    /// note_lease 按具体租约的起步时间记账，防止客户端中途取消导致 FIFO 错位。
+    pub fn note_lease(&self, key: &str, kind: &str, started_at: Instant) {
+        self.note_inner(key, kind, Some(started_at));
+    }
+
+    fn note_inner(&self, key: &str, kind: &str, started_at: Option<Instant>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let o = self.opts.clone();
@@ -433,14 +470,24 @@ impl Pool {
             limit: live.inflight,
             ..Default::default()
         });
-        // 这一笔的起步时间：结局回来了，就从待定队列里取最老的一条
-        let stamp = if slot.pending.is_empty() {
-            None
-        } else {
-            Some(slot.pending.remove(0))
+        // 这一笔的起步时间：优先按传入的 Lease 起步时间精确摘除，否则退化为 FIFO
+        let stamp = match started_at {
+            Some(ts) => {
+                if let Some(pos) = slot.pending.iter().position(|t| *t == ts) {
+                    slot.pending.remove(pos);
+                }
+                Some(ts)
+            }
+            None => {
+                if slot.pending.is_empty() {
+                    None
+                } else {
+                    Some(slot.pending.remove(0))
+                }
+            }
         };
         match kind {
-            "busy" => {
+            "busy" | "rate" => {
                 slot.refusals += 1;
                 slot.busy_until = Some(now + Duration::from_millis(o.busy_cooldown_ms));
                 // 同一个账号在别人还在飞的时候被再拒一次：压它的座位一档。这条规则来自
@@ -458,7 +505,7 @@ impl Pool {
                 if slot.recent.len() >= o.double_refusals.max(2) {
                     slot.recent.clear();
                     slot.rest_until = Some(now + Duration::from_millis(o.hold_ms));
-                    slot.rest_kind = "busy";
+                    slot.rest_kind = if kind == "rate" { "rate" } else { "busy" };
                 }
             }
             "spent" => {
@@ -468,6 +515,10 @@ impl Pool {
             "auth" => {
                 slot.rest_until = Some(now + Duration::from_millis(o.auth_ms));
                 slot.rest_kind = "auth";
+            }
+            "suspended" => {
+                slot.rest_until = Some(now + Duration::from_millis(o.auth_ms));
+                slot.rest_kind = "suspended";
             }
             "congested" => {
                 // 厂商按出口 IP 限并发。这不是这个账号的问题：给账号记过会让全部账号
@@ -480,16 +531,19 @@ impl Pool {
                 slot.rest_kind = "broken";
             }
             "risk" | "edge" => {
-                slot.rest_until = Some(now + Duration::from_millis(o.risk_ms));
-                slot.rest_kind = "risk";
+                let ms = if kind == "edge" { o.edge_ms } else { o.risk_ms };
+                slot.rest_until = Some(now + Duration::from_millis(ms));
+                slot.rest_kind = if kind == "edge" { "edge" } else { "risk" };
             }
             _ => {}
         }
-        // 被拒的尝试没有跑模型：把它的起步时间从工作预算里退回去，后面的请求才排得动。
+        // 被拒或请求参数无效（未实际跑模型）的尝试：把它的起步时间从工作预算里退回去，后面的请求才排得动。
         // 到达账不退——edge 看到的是「到达了几次」，不是「收下了几个」。
-        if kind == "busy" || kind == "congested" {
+        if matches!(kind, "busy" | "rate" | "congested" | "bad_request" | "suspended" | "spent") {
             if let Some(t) = stamp {
-                inner.starts.retain(|s| *s != t);
+                if let Some(pos) = inner.starts.iter().position(|s| *s == t) {
+                    inner.starts.remove(pos);
+                }
             }
         }
         drop(inner);
@@ -653,6 +707,128 @@ mod tests {
             assert_eq!(*inflight, 0);
             assert!(rest.is_none(), "no account may go to rest because of an IP-wide refusal");
         }
+    }
+
+    #[test]
+    fn rate_refusal_cools_account_and_refunds_budget() {
+        let targets = vec![target("a")];
+        let pool = Pool::new(Opts {
+            inflight: 1,
+            start_gap_ms: 0,
+            busy_cooldown_ms: 5_000,
+            rpm: 1,
+            ..Opts::default()
+        });
+        pool.touch(&targets);
+        let lease = match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Lease(l) => l,
+            _ => panic!("expected seat"),
+        };
+        let started = lease.started_at();
+        drop(lease);
+        pool.note_lease("key-a", "rate", started);
+        // 账号应进入冷却
+        match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Wait(d) => assert!(d.as_millis() > 0),
+            _ => panic!("rate-limited account should cool down"),
+        }
+        // 工作预算已退回，到达账未退；换成另一个不冷却的账号应该能立刻发
+        let targets2 = vec![target("a"), target("b")];
+        assert!(matches!(pool.acquire(&targets2, &HashSet::new()), Ready::Lease(_)));
+    }
+
+    #[test]
+    fn edge_refusal_rests_slot_for_edge_ms_not_risk_ms() {
+        let targets = vec![target("a")];
+        let pool = Pool::new(Opts {
+            start_gap_ms: 0,
+            edge_ms: 80,
+            risk_ms: 60_000,
+            ..Opts::default()
+        });
+        pool.touch(&targets);
+        pool.note("key-a", "edge");
+        let snap = pool.snapshot();
+        let rest = snap[0].3.expect("slot should rest");
+        assert!(rest.as_millis() <= 200, "edge rest should use edge_ms, got {rest:?}");
+    }
+
+    #[test]
+    fn rpm_budget_does_not_scale_with_exhausted_accounts() {
+        let targets: Vec<Target> = ["a", "b", "c"].iter().map(|n| target(n)).collect();
+        let pool = Pool::new(Opts {
+            inflight: 1,
+            start_gap_ms: 0,
+            rpm: 1,
+            hold_ms: 60_000,
+            ..Opts::default()
+        });
+        pool.touch(&targets);
+        // 两个账号耗尽进入休息
+        pool.note("key-a", "spent");
+        pool.note("key-b", "spent");
+        // 只剩 1 个活跃账号，所以整机每分钟预算只能是 1（不能按 3 放大）
+        let lease = match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Lease(l) => l,
+            _ => panic!("first request on remaining account should succeed"),
+        };
+        let started = lease.started_at();
+        drop(lease);
+        pool.note_lease("key-c", "ok", started);
+        match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Wait(_) => {}
+            Ready::Lease(_) => panic!("exhausted accounts inflated active rpm budget"),
+            Ready::Rest(r) => panic!("unexpected rest: {r}"),
+        }
+    }
+
+    #[test]
+    fn retuning_inflight_raises_effective_global_concurrency() {
+        let targets = vec![target("a"), target("b")];
+        let pool = pool(&targets);
+        pool.retune(Some(2), None);
+        let l1 = match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Lease(l) => l,
+            _ => panic!("first lease"),
+        };
+        let l2 = match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Lease(l) => l,
+            _ => panic!("second lease should be allowed after retune(inflight=2)"),
+        };
+        drop(l1);
+        drop(l2);
+    }
+
+    #[test]
+    fn note_lease_removes_exact_started_at_without_fifo_mismatch() {
+        let targets = vec![target("a")];
+        let pool = Pool::new(Opts {
+            inflight: 2,
+            global_inflight: 2,
+            start_gap_ms: 0,
+            busy_cooldown_ms: 0,
+            rpm: 2,
+            ..Opts::default()
+        });
+        pool.touch(&targets);
+        let l1 = match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Lease(l) => l,
+            _ => panic!("l1"),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let l2 = match pool.acquire(&targets, &HashSet::new()) {
+            Ready::Lease(l) => l,
+            _ => panic!("l2"),
+        };
+        let t1 = l1.started_at();
+        let t2 = l2.started_at();
+        // 模拟客户端取消 l1（未调用 note），然后 l2 遇到 busy 退费
+        drop(l1);
+        drop(l2);
+        pool.note_lease("key-a", "busy", t2);
+        let inner = pool.inner.lock().unwrap();
+        assert_eq!(inner.starts, vec![t1], "only l2's timestamp should be refunded");
+        assert_eq!(inner.slots["key-a"].pending, vec![t1]);
     }
 }
 

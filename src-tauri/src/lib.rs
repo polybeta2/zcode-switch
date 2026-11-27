@@ -1859,6 +1859,7 @@ pub fn run() {
             glass::glass_sync,
             gateway::gateway_status,
             gateway::gateway_set_limits,
+            gateway::gateway_set_host,
             gateway::gateway_start,
             gateway::gateway_stop,
         ])

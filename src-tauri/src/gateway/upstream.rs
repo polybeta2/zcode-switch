@@ -52,12 +52,21 @@ pub async fn post(url: &str, headers: &[(String, String)], body: &Value) -> Resu
     req.json(body).send().await
 }
 
-/// read_text 读完整条响应体，最多 cap 字节。超过就截断——这不是正常的路径，
-/// 正常的错误响应都很短，截断只是防止一个坏上游把内存吃光。
-pub async fn read_text(resp: reqwest::Response, cap: usize) -> Result<Reply, reqwest::Error> {
-    let bytes = resp.bytes().await?;
-    let take = bytes.len().min(cap);
-    let text = String::from_utf8_lossy(&bytes[..take]).to_string();
+/// read_text 读完整条响应体，最多 cap 字节。边收边截断，防止异常大响应把内存吃光。
+pub async fn read_text(mut resp: reqwest::Response, cap: usize) -> Result<Reply, reqwest::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = cap.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= cap {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
     Ok(Reply { text })
 }
 

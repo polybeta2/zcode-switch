@@ -446,21 +446,38 @@ pub fn run(args: &[String]) -> (String, i32) {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("status");
             match sub {
                 "status" => {
-                    let st = crate::gateway::status_of(&paths);
+                    let mut st = crate::gateway::status_of(&paths);
                     let port = st.get("port").and_then(|p| p.as_u64()).unwrap_or(0);
-                    // 端口上到底有没有人在答，只有真连一次才知道：界面里的状态说的
-                    // 是「这个进程里有没有」，而 CLI 是另一个进程
-                    let listening = ureq::AgentBuilder::new()
+                    let token = st
+                        .get("token")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    // 端口上到底有没有人在答，只有真连一次才知道：带 token 拉回正在跑的实时统计
+                    let live = ureq::AgentBuilder::new()
                         .timeout(std::time::Duration::from_millis(800))
                         .build()
                         .get(&format!("http://127.0.0.1:{port}/healthz"))
+                        .set("Authorization", &format!("Bearer {token}"))
                         .call()
-                        .is_ok();
-                    let mut v = st;
-                    if let Some(o) = v.as_object_mut() {
+                        .ok()
+                        .and_then(|r| r.into_json::<Value>().ok());
+                    let listening = live.is_some();
+                    if let Some(o) = st.as_object_mut() {
                         o.insert("listening".into(), Value::Bool(listening));
+                        if let Some(live_obj) = live.as_ref().and_then(|v| v.as_object()) {
+                            o.insert("running".into(), Value::Bool(true));
+                            for k in ["uptime_s", "served", "refused", "limits", "models", "resting"] {
+                                if let Some(val) = live_obj.get(k) {
+                                    o.insert(k.into(), val.clone());
+                                }
+                            }
+                            if let Some(ts) = live_obj.get("targets").and_then(|v| v.as_array()) {
+                                o.insert("targets".into(), json!(ts.len()));
+                            }
+                        }
                     }
-                    ok(v)
+                    ok(st)
                 }
                 "start" => {
                     let port = flag(rest, "--port").and_then(|p| p.parse::<u16>().ok());

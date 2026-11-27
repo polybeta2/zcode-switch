@@ -88,13 +88,38 @@ fn parts_to_anthropic(content: &[Value], warn: &mut Vec<String>) -> Vec<Value> {
     out
 }
 
-fn is_tool_results(m: &Value) -> bool {
-    m.get("role").and_then(|r| r.as_str()) == Some("user")
-        && m
-            .get("content")
-            .and_then(|c| c.as_array())
-            .map(|items| items.iter().all(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
-            .unwrap_or(false)
+fn push_turn(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(prev) = out.last_mut() {
+        if prev.get("role").and_then(|r| r.as_str()) == Some(role) {
+            if let Some(obj) = prev.as_object_mut() {
+                match obj.get_mut("content") {
+                    Some(Value::Array(items)) => {
+                        items.extend(blocks);
+                        return;
+                    }
+                    Some(Value::String(s)) => {
+                        let mut merged = Vec::with_capacity(blocks.len() + 1);
+                        if !s.is_empty() {
+                            merged.push(json!({ "type": "text", "text": s.clone() }));
+                        }
+                        merged.extend(blocks);
+                        obj.insert("content".into(), Value::Array(merged));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let content = if blocks.len() == 1 && blocks[0].get("type").and_then(|t| t.as_str()) == Some("text") {
+        blocks[0].get("text").cloned().unwrap_or(json!(""))
+    } else {
+        Value::Array(blocks)
+    };
+    out.push(json!({ "role": role, "content": content }));
 }
 
 fn tool_result_block(m: &Value) -> Value {
@@ -188,15 +213,7 @@ pub fn to_anthropic(body: &Value, default_max_tokens: u32) -> Result<(Value, Vec
         }
         if role == "tool" {
             // 连续的 tool 结果是一轮 user，Anthropic 要这样
-            let block = tool_result_block(m);
-            let merge = out
-                .last_mut()
-                .filter(|prev| is_tool_results(prev))
-                .and_then(|prev| prev.get_mut("content").and_then(|c| c.as_array_mut()));
-            match merge {
-                Some(items) => items.push(block),
-                None => out.push(json!({ "role": "user", "content": [block] })),
-            }
+            push_turn(&mut out, "user", vec![tool_result_block(m)]);
             continue;
         }
         if role == "assistant" {
@@ -220,7 +237,13 @@ pub fn to_anthropic(body: &Value, default_max_tokens: u32) -> Result<(Value, Vec
                         json!({})
                     } else {
                         match serde_json::from_str::<Value>(args) {
-                            Ok(v) => v,
+                            Ok(v @ Value::Object(_)) => v,
+                            Ok(_) => {
+                                warn.push(format!(
+                                    "tool call {name} had arguments that are not a JSON object; sent as an empty object"
+                                ));
+                                json!({})
+                            }
                             Err(_) => {
                                 // 解析不了的参数是客户端的错，但在这里抛出去会丢掉整轮：
                                 // 发它想要的东西
@@ -239,15 +262,7 @@ pub fn to_anthropic(body: &Value, default_max_tokens: u32) -> Result<(Value, Vec
                     blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
                 }
             }
-            if blocks.is_empty() {
-                continue;
-            }
-            let content = if blocks.len() == 1 && blocks[0].get("type").and_then(|t| t.as_str()) == Some("text") {
-                blocks[0].get("text").cloned().unwrap_or(json!(""))
-            } else {
-                Value::Array(blocks)
-            };
-            out.push(json!({ "role": "assistant", "content": content }));
+            push_turn(&mut out, "assistant", blocks);
             continue;
         }
         if role == "user" {
@@ -256,27 +271,8 @@ pub fn to_anthropic(body: &Value, default_max_tokens: u32) -> Result<(Value, Vec
                 Some(Value::String(s)) if !s.is_empty() => vec![json!({ "type": "text", "text": s })],
                 _ => Vec::new(),
             };
-            if parts.is_empty() {
-                continue;
-            }
-            // 紧跟在 tool 结果后面说的话属于同一轮：Anthropic 把一轮读成一个 block 列表，
-            // 拆开会让模型把工具结果和问题分开答
-            if is_tool_results(out.last().unwrap_or(&Value::Null)) {
-                let items = out
-                    .last_mut()
-                    .and_then(|p| p.get_mut("content"))
-                    .and_then(|c| c.as_array_mut());
-                if let Some(items) = items {
-                    items.extend(parts);
-                }
-                continue;
-            }
-            let content = if parts.len() == 1 && parts[0].get("type").and_then(|t| t.as_str()) == Some("text") {
-                parts[0].get("text").cloned().unwrap_or(json!(""))
-            } else {
-                Value::Array(parts)
-            };
-            out.push(json!({ "role": "user", "content": content }));
+            // 紧跟在 tool 结果或连续 user 轮后面的话合并成同一轮，满足 Anthropic 严格交替角色要求
+            push_turn(&mut out, "user", parts);
             continue;
         }
         warn.push(format!("dropped a message with role {role}"));
@@ -290,6 +286,7 @@ pub fn to_anthropic(body: &Value, default_max_tokens: u32) -> Result<(Value, Vec
     req.insert("model".into(), Value::String(model));
     let max_tokens = obj
         .get("max_tokens")
+        .or_else(|| obj.get("max_completion_tokens"))
         .and_then(|m| m.as_f64())
         .filter(|m| *m > 0.0)
         .map(|m| m.floor() as u64)
@@ -535,6 +532,179 @@ pub fn sse_text(v: &Value) -> String {
     }
 }
 
+/// Utf8Decoder 按字符边界增量解码字节流，防止多字节 UTF-8（如中文）跨 TCP 分片被截断成 U+FFFD。
+#[derive(Default)]
+pub struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        if self.pending.is_empty() {
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                return s.to_string();
+            }
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        let mut consumed = 0usize;
+        while consumed < self.pending.len() {
+            match std::str::from_utf8(&self.pending[consumed..]) {
+                Ok(s) => {
+                    out.push_str(s);
+                    consumed = self.pending.len();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(s) = std::str::from_utf8(&self.pending[consumed..consumed + valid]) {
+                            out.push_str(s);
+                        }
+                        consumed += valid;
+                    }
+                    match e.error_len() {
+                        Some(bad) => {
+                            out.push('\u{FFFD}');
+                            consumed += bad;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = String::from_utf8_lossy(&self.pending).to_string();
+        self.pending.clear();
+        tail
+    }
+}
+
+fn next_event_end(buf: &str) -> Option<(usize, usize)> {
+    let lf = buf.find("\n\n").map(|i| (i, 2));
+    let crlf = buf.find("\r\n\r\n").map(|i| (i, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn parse_sse_event(raw: &str) -> Option<(String, String, Value)> {
+    let mut name = String::new();
+    let mut data: Vec<&str> = Vec::new();
+    for line in raw.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(rest) = line.strip_prefix("event:") {
+            name = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data.push(rest.trim());
+        }
+    }
+    if data.is_empty() {
+        return None;
+    }
+    let data_text = data.join("\n");
+    let j: Value = serde_json::from_str(&data_text).ok()?;
+    if name.is_empty() {
+        if let Some(t) = j.get("type").and_then(|t| t.as_str()) {
+            name = t.to_string();
+        }
+    }
+    Some((name, data_text, j))
+}
+
+/// SseProbe 用于 Anthropic 原样透传入口的 preroll：不改写任何字节，只窥探是否已经产出真实内容或报错。
+#[derive(Default)]
+pub struct SseProbe {
+    utf8: Utf8Decoder,
+    buffer: String,
+    content: bool,
+    error: Option<String>,
+}
+
+impl SseProbe {
+    pub fn feed_bytes(&mut self, bytes: &[u8]) {
+        let text = self.utf8.push(bytes);
+        if !text.is_empty() {
+            self.buffer.push_str(&text);
+            while let Some((at, sep)) = next_event_end(&self.buffer) {
+                let raw: String = self.buffer.drain(..at + sep).collect();
+                self.inspect_event(&raw[..raw.len() - sep]);
+            }
+        }
+    }
+
+    pub fn finish(&mut self) {
+        let tail = self.utf8.finish();
+        if !tail.is_empty() {
+            self.buffer.push_str(&tail);
+        }
+        while let Some((at, sep)) = next_event_end(&self.buffer) {
+            let raw: String = self.buffer.drain(..at + sep).collect();
+            self.inspect_event(&raw[..raw.len() - sep]);
+        }
+        if !self.buffer.trim().is_empty() {
+            let rem = std::mem::take(&mut self.buffer);
+            self.inspect_event(&rem);
+        }
+    }
+
+    pub fn saw_content(&self) -> bool {
+        self.content
+    }
+
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    fn inspect_event(&mut self, raw: &str) {
+        let Some((name, data_text, j)) = parse_sse_event(raw) else {
+            return;
+        };
+        match name.as_str() {
+            "content_block_start" => {
+                if j.get("content_block")
+                    .and_then(|b| b.get("type"))
+                    .and_then(|t| t.as_str())
+                    == Some("tool_use")
+                {
+                    self.content = true;
+                }
+            }
+            "content_block_delta" => {
+                let d = j.get("delta").unwrap_or(&Value::Null);
+                let has = match d.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    "text_delta" => d.get("text").and_then(|t| t.as_str()).is_some_and(|s| !s.is_empty()),
+                    "thinking_delta" => d.get("thinking").and_then(|t| t.as_str()).is_some_and(|s| !s.is_empty()),
+                    "input_json_delta" => d.get("partial_json").and_then(|t| t.as_str()).is_some_and(|s| !s.is_empty()),
+                    _ => false,
+                };
+                if has {
+                    self.content = true;
+                }
+            }
+            "error" if !self.content && self.error.is_none() => {
+                self.error = Some(data_text);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// StreamTranslator 把厂商的事件流当场翻成 OpenAI 的 chunk：喂给它手里的字节，
 /// 写出它返回的东西，上游结束后调一次 finish。
 pub struct StreamTranslator {
@@ -542,6 +712,7 @@ pub struct StreamTranslator {
     named: bool,
     pub id: String,
     created: i64,
+    utf8: Utf8Decoder,
     buffer: String,
     block_types: std::collections::HashMap<i64, String>,
     tool_index: std::collections::HashMap<i64, i64>,
@@ -551,6 +722,7 @@ pub struct StreamTranslator {
     started: bool,
     /// 见过真正的正文（文字、思考或工具参数）。网关靠它判断「这个流已经接上了」。
     content: bool,
+    last_error: Option<String>,
 }
 
 impl StreamTranslator {
@@ -560,6 +732,7 @@ impl StreamTranslator {
             named: !model.is_empty(),
             id: id.unwrap_or_else(|| format!("chatcmpl-{}", rnd_suffix(10))),
             created,
+            utf8: Utf8Decoder::default(),
             buffer: String::new(),
             block_types: Default::default(),
             tool_index: Default::default(),
@@ -568,12 +741,17 @@ impl StreamTranslator {
             usage: None,
             started: false,
             content: false,
+            last_error: None,
         }
     }
 
     /// saw_content 是这个流是不是已经说过人话了。只有角色那一帧不算。
     pub fn saw_content(&self) -> bool {
         self.content
+    }
+
+    pub fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
     }
 
     fn chunk(&self, delta: Value, finish_reason: Option<&str>, extra: Option<Value>) -> String {
@@ -599,39 +777,30 @@ impl StreamTranslator {
         sse_text(&Value::Object(o))
     }
 
-    /// feed 吃下手里的字节，给出它们凑齐的那些事件。
+    /// feed_bytes 按 UTF-8 字符边界解码字节分片后喂给 SSE 解析器。
+    pub fn feed_bytes(&mut self, bytes: &[u8]) -> String {
+        let text = self.utf8.push(bytes);
+        if text.is_empty() {
+            return String::new();
+        }
+        self.feed(&text)
+    }
+
+    /// feed 吃下手里的文本，给出它们凑齐的那些事件。
     pub fn feed(&mut self, text: &str) -> String {
         self.buffer.push_str(text);
         let mut out = String::new();
-        while let Some(at) = self.buffer.find("\n\n") {
-            let raw: String = self.buffer.drain(..at + 2).collect();
-            out.push_str(&self.event(&raw[..raw.len() - 2]));
+        while let Some((at, sep)) = next_event_end(&self.buffer) {
+            let raw: String = self.buffer.drain(..at + sep).collect();
+            out.push_str(&self.event(&raw[..raw.len() - sep]));
         }
         out
     }
 
     fn event(&mut self, raw: &str) -> String {
-        let mut name = String::new();
-        let mut data: Vec<&str> = Vec::new();
-        for line in raw.split('\n') {
-            if let Some(rest) = line.strip_prefix("event:") {
-                name = rest.trim().to_string();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data.push(rest.trim());
-            }
-        }
-        if data.is_empty() {
+        let Some((name, data_text, j)) = parse_sse_event(raw) else {
             return String::new();
-        }
-        let j: Value = match serde_json::from_str(&data.join("\n")) {
-            Ok(v) => v,
-            Err(_) => return String::new(),
         };
-        if name.is_empty() {
-            if let Some(t) = j.get("type").and_then(|t| t.as_str()) {
-                name = t.to_string();
-            }
-        }
         match name.as_str() {
             "message_start" => {
                 let message = j.get("message").cloned().unwrap_or(json!({}));
@@ -679,24 +848,24 @@ impl StreamTranslator {
                 let d = j.get("delta").cloned().unwrap_or(json!({}));
                 match d.get("type").and_then(|t| t.as_str()).unwrap_or("") {
                     "text_delta" => match d.get("text").and_then(|t| t.as_str()) {
-                        Some(t) => {
+                        Some(t) if !t.is_empty() => {
                             self.content = true;
                             self.chunk(json!({ "content": t }), None, None)
                         }
-                        None => String::new(),
+                        _ => String::new(),
                     },
                     "thinking_delta" => match d.get("thinking").and_then(|t| t.as_str()) {
-                        Some(t) => {
+                        Some(t) if !t.is_empty() => {
                             self.content = true;
                             self.chunk(json!({ "reasoning_content": t }), None, None)
                         }
-                        None => String::new(),
+                        _ => String::new(),
                     },
                     "input_json_delta" => {
                         let index = j.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
                         let idx = self.tool_index.get(&index).copied();
                         match (idx, d.get("partial_json").and_then(|p| p.as_str())) {
-                            (Some(idx), Some(pj)) => {
+                            (Some(idx), Some(pj)) if !pj.is_empty() => {
                                 self.content = true;
                                 self.chunk(
                                     json!({ "tool_calls": [{ "index": idx, "function": { "arguments": pj } }] }),
@@ -729,10 +898,14 @@ impl StreamTranslator {
                 String::new()
             }
             "error" => {
+                if !self.content && self.last_error.is_none() {
+                    self.last_error = Some(data_text);
+                }
                 let msg = j
                     .get("error")
                     .and_then(|e| e.get("message"))
                     .and_then(|m| m.as_str())
+                    .or_else(|| j.get("msg").and_then(|m| m.as_str()))
                     .unwrap_or("upstream error");
                 let typ = j
                     .get("error")
@@ -745,10 +918,17 @@ impl StreamTranslator {
         }
     }
 
-    /// finish 收尾：最后一个 chunk 带 finish reason 和 usage，然后是 OpenAI 客户端
-    /// 停在的那个哨兵。
+    /// finish 收尾：冲刷残留字节与末尾未带空行的事件，再发最后一个带 finish_reason/usage 的 chunk 和哨兵。
     pub fn finish(&mut self) -> String {
         let mut out = String::new();
+        let tail_utf8 = self.utf8.finish();
+        if !tail_utf8.is_empty() {
+            out.push_str(&self.feed(&tail_utf8));
+        }
+        if !self.buffer.trim().is_empty() {
+            let rem = std::mem::take(&mut self.buffer);
+            out.push_str(&self.event(&rem));
+        }
         let extra = self.usage.take().map(|u| json!({ "usage": usage_of(&u).1 }));
         let fr = self.finish.clone().unwrap_or_else(|| "stop".into());
         out.push_str(&self.chunk(json!({}), Some(&fr), extra));

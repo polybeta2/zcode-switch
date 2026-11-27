@@ -29,11 +29,11 @@ pub mod upstream;
 
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use crate::gateway::pool::{Opts, Pool};
 use crate::store::Paths;
@@ -46,6 +46,8 @@ struct Running {
     host: String,
     port: u16,
     stop: Option<oneshot::Sender<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    done_async: Arc<Notify>,
     started: Instant,
     /// 留着它，是为了能热改并发与每分钟预算：改了立刻生效，不用停一次网关。
     pool: Arc<Pool>,
@@ -68,9 +70,8 @@ fn read_config(paths: &Paths) -> Value {
 }
 
 fn write_config(paths: &Paths, v: &Value) {
-    let _ = std::fs::create_dir_all(paths.store_dir());
     if let Ok(s) = serde_json::to_string_pretty(v) {
-        let _ = std::fs::write(config_file(paths), s);
+        let _ = crate::store::atomic_write(&config_file(paths), &s);
     }
 }
 
@@ -226,8 +227,12 @@ pub async fn start(paths: Paths, port: Option<u16>, host: Option<String>) -> Res
     ctx.targets();
     let app = server::router(ctx);
     let (tx, rx) = oneshot::channel::<()>();
-    // 用 tauri 的执行器起这个任务：它是 tokio，而且是应用自己的那个运行时
-    tauri::async_runtime::spawn(async move {
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_async = Arc::new(Notify::new());
+    let done_task = Arc::clone(&done);
+    let done_async_task = Arc::clone(&done_async);
+    // 复用当前所在的 Tokio 运行时（GUI / CLI / 集成测试共一套，不再另起执行器）
+    tokio::spawn(async move {
         let served = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = rx.await;
@@ -236,6 +241,12 @@ pub async fn start(paths: Paths, port: Option<u16>, host: Option<String>) -> Res
         if let Err(e) = served {
             eprintln!("gateway stopped: {e}");
         }
+        let (lock, cvar) = &*done_task;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cvar.notify_all();
+        }
+        done_async_task.notify_waiters();
     });
 
     {
@@ -244,6 +255,8 @@ pub async fn start(paths: Paths, port: Option<u16>, host: Option<String>) -> Res
             host: want_host.clone(),
             port: actual,
             stop: Some(tx),
+            done,
+            done_async,
             started: Instant::now(),
             pool: Arc::clone(&pool),
         });
@@ -259,17 +272,73 @@ pub async fn start(paths: Paths, port: Option<u16>, host: Option<String>) -> Res
 }
 
 pub fn stop(paths: &Paths) -> Value {
-    {
+    let wait_done = {
         let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut r) = guard.take() {
+        guard.take().map(|mut r| {
             if let Some(tx) = r.stop.take() {
                 let _ = tx.send(());
             }
+            r.done
+        })
+    };
+    if let Some(done) = wait_done {
+        let (lock, cvar) = &*done;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*g {
+            let _ = cvar.wait_timeout_while(g, Duration::from_secs(2), |v| !*v);
         }
     }
-    // 让 graceful shutdown 走完再报状态，界面上的「已停止」才是真的
-    std::thread::sleep(Duration::from_millis(150));
     status_of(paths)
+}
+
+pub async fn stop_async(paths: &Paths) -> Value {
+    let wait_done = {
+        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+        guard.take().map(|mut r| (r.stop.take(), r.done, r.done_async))
+    };
+    if let Some((stop_tx, done, done_async)) = wait_done {
+        let notified = done_async.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(tx) = stop_tx {
+            let _ = tx.send(());
+        }
+        let already = *done.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !already {
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    }
+    status_of(paths)
+}
+
+/// set_host 校验并持久化监听地址；若网关正在运行且地址变化，自动优雅重启到新地址。
+pub async fn set_host(paths: Paths, host: String) -> Result<Value, String> {
+    let h = host.trim().to_string();
+    if h.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!(
+            "监听地址 {h} 不是合法的 IP（写 127.0.0.1 只听本机，写 0.0.0.0 让 WSL/局域网也能连）"
+        ));
+    }
+    let mut cfg = read_config(&paths);
+    if let Some(o) = cfg.as_object_mut() {
+        o.insert("host".into(), Value::String(h.clone()));
+    }
+    write_config(&paths, &cfg);
+    let restart_port = {
+        let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(r) if r.host != h => Some(r.port),
+            _ => None,
+        }
+    };
+    if let Some(port) = restart_port {
+        stop_async(&paths).await;
+        return start(paths, Some(port), Some(h)).await;
+    }
+    Ok(status_of(&paths))
 }
 
 // ---------------------------------------------------------------- 给界面的口
@@ -327,6 +396,11 @@ pub async fn gateway_start(port: Option<u16>, host: Option<String>) -> Result<Va
 }
 
 #[tauri::command]
-pub fn gateway_stop() -> Value {
-    stop(&Paths::detect())
+pub async fn gateway_stop() -> Value {
+    stop_async(&Paths::detect()).await
+}
+
+#[tauri::command]
+pub async fn gateway_set_host(host: String) -> Result<Value, String> {
+    set_host(Paths::detect(), host).await
 }

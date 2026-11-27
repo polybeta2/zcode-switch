@@ -9,7 +9,7 @@ use crate::gateway::prompt::prompt;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-pub const APP_VERSION: &str = "3.17.2";
+pub const APP_VERSION: &str = "4.0.0";
 pub const ZCODE_ORIGIN: &str = "https://zcode.z.ai";
 pub const START_BASE: &str = "https://zcode.z.ai/api/v1/zcode-plan/anthropic";
 
@@ -77,11 +77,7 @@ pub fn session_of(id: &str, device: &str) -> String {
 
 /// 一条请求的 x-query-id：用户这一问的 UUID，同一轮的每条请求相同，换一轮就换一个。
 /// 读不出 Messages 结构的请求体给空串，也就是不发这个头。
-pub fn query_of(text: &str, session: &str) -> String {
-    let v: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return String::new(),
-    };
+pub fn query_of_value(v: &Value, session: &str) -> String {
     let msgs = match v.get("messages").and_then(|m| m.as_array()) {
         Some(m) => m,
         None => return String::new(),
@@ -107,6 +103,14 @@ pub fn query_of(text: &str, session: &str) -> String {
     } else {
         uuid_of(&format!("zcode-query\0{session}\0{n}"))
     }
+}
+
+pub fn query_of(text: &str, session: &str) -> String {
+    let v: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return String::new(),
+    };
+    query_of_value(&v, session)
 }
 
 /// metadata.user_id 按 ZCode 的写法：设备 id、空的账号 uuid、所属会话。
@@ -181,6 +185,127 @@ fn strip_cache(v: &mut Value) {
     }
 }
 
+/// dress_value 原地把一条 Messages 请求 Value 穿成 ZCode 发出的样子，避免无谓的二次序列化。
+pub fn dress_value(b: &mut Value, site: &str, device: &str, session: &str) {
+    let obj = match b.as_object_mut() {
+        Some(o) => o,
+        None => return,
+    };
+    let turns = match obj.get("messages").and_then(|m| m.as_array()) {
+        Some(m) => m.clone(),
+        None => return,
+    };
+    let model = obj
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut own: Vec<String> = Vec::new();
+    match obj.get("system") {
+        Some(Value::String(s)) => {
+            if !s.trim().is_empty() {
+                own.push(s.clone());
+            }
+        }
+        Some(Value::Array(items)) => {
+            for x in items {
+                if x.get("type").and_then(|t| t.as_str()) != Some("text") {
+                    continue;
+                }
+                if let Some(t) = x.get("text").and_then(|t| t.as_str()) {
+                    if !t.trim().is_empty() {
+                        own.push(t.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let skill = obj
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|ts| {
+            ts.iter()
+                .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("Skill"))
+        })
+        .unwrap_or(false);
+    let provider = if site == "bigmodel" { "bigmodel-api" } else { "zai-api" };
+    let p = prompt();
+    let mut dynamic: Vec<String> = vec![p.dynamic_behavior.clone()];
+    if skill {
+        dynamic.push(p.session_guidance.clone());
+    }
+    dynamic.push(environment());
+    if !model.is_empty() {
+        dynamic.push(
+            p.powered_by
+                .replace("{provider}", provider)
+                .replace("{model}", &model),
+        );
+    }
+    dynamic.push(p.context_management.clone());
+    dynamic.extend(own);
+    obj.insert(
+        "system".into(),
+        json!([
+            cached(&p.cli_prefix),
+            cached(&p.stable_sections.join("\n\n")),
+            cached(&format!("\n\n{}", dynamic.join("\n\n"))),
+        ]),
+    );
+    let mut all: Vec<Value> = vec![context_prefix()];
+    all.extend(turns);
+    let mut last: Option<usize> = None;
+    for (i, m) in all.iter_mut().enumerate() {
+        if m.get("role").and_then(|r| r.as_str()) == Some("system") {
+            continue;
+        }
+        last = Some(i);
+        if let Some(c) = m.get_mut("content") {
+            strip_cache(c);
+        }
+    }
+    if let Some(i) = last {
+        let m = &mut all[i];
+        let mut replaced: Option<Value> = None;
+        if let Some(Value::String(s)) = m.get("content") {
+            replaced = Some(json!([cached(s)]));
+        }
+        match replaced {
+            Some(v) => {
+                if let Some(o) = m.as_object_mut() {
+                    o.insert("content".into(), v);
+                }
+            }
+            None => {
+                if let Some(items) = m.get_mut("content").and_then(|c| c.as_array_mut()) {
+                    if let Some(x) = items.last_mut() {
+                        if let Some(o) = x.as_object_mut() {
+                            if !o.contains_key("cache_control") {
+                                o.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    obj.insert("messages".into(), Value::Array(all));
+    if let Some(items) = obj.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        for t in items.iter_mut() {
+            if let Some(o) = t.as_object_mut() {
+                o.remove("cache_control");
+            }
+        }
+    }
+    let mut meta: Map<String, Value> = match obj.get("metadata") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    meta.insert("user_id".into(), Value::String(user_id_of(device, session)));
+    obj.insert("metadata".into(), Value::Object(meta));
+}
+
 /// dress 把一条 Messages 请求体穿成 ZCode 发出的样子：三个带缓存标记的系统块、
 /// 第一轮的日期前缀、只有最后一轮带缓存标记、tools 上不带、metadata 写设备。
 /// 读不出 Messages 结构的，原样返回。
@@ -192,126 +317,36 @@ pub fn dress(text: &str, site: &str, device: &str, session: &str) -> String {
         Ok(v) => v,
         Err(_) => return text.to_string(),
     };
-    {
-        let obj = match b.as_object_mut() {
-            Some(o) => o,
-            None => return text.to_string(),
-        };
-        let turns = match obj.get("messages").and_then(|m| m.as_array()) {
-            Some(m) => m.clone(),
-            None => return text.to_string(),
-        };
-        let model = obj
-            .get("model")
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut own: Vec<String> = Vec::new();
-        match obj.get("system") {
-            Some(Value::String(s)) => {
-                if !s.trim().is_empty() {
-                    own.push(s.clone());
-                }
-            }
-            Some(Value::Array(items)) => {
-                for x in items {
-                    if x.get("type").and_then(|t| t.as_str()) != Some("text") {
-                        continue;
-                    }
-                    if let Some(t) = x.get("text").and_then(|t| t.as_str()) {
-                        if !t.trim().is_empty() {
-                            own.push(t.to_string());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let skill = obj
-            .get("tools")
-            .and_then(|t| t.as_array())
-            .map(|ts| {
-                ts.iter()
-                    .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("Skill"))
-            })
-            .unwrap_or(false);
-        let provider = if site == "bigmodel" { "bigmodel-api" } else { "zai-api" };
-        let p = prompt();
-        let mut dynamic: Vec<String> = vec![p.dynamic_behavior.clone()];
-        if skill {
-            dynamic.push(p.session_guidance.clone());
-        }
-        dynamic.push(environment());
-        if !model.is_empty() {
-            dynamic.push(
-                p.powered_by
-                    .replace("{provider}", provider)
-                    .replace("{model}", &model),
-            );
-        }
-        dynamic.push(p.context_management.clone());
-        dynamic.extend(own);
-        obj.insert(
-            "system".into(),
-            json!([
-                cached(&p.cli_prefix),
-                cached(&p.stable_sections.join("\n\n")),
-                cached(&format!("\n\n{}", dynamic.join("\n\n"))),
-            ]),
-        );
-        let mut all: Vec<Value> = vec![context_prefix()];
-        all.extend(turns);
-        let mut last: Option<usize> = None;
-        for (i, m) in all.iter_mut().enumerate() {
-            if m.get("role").and_then(|r| r.as_str()) == Some("system") {
-                continue;
-            }
-            last = Some(i);
-            if let Some(c) = m.get_mut("content") {
-                strip_cache(c);
-            }
-        }
-        if let Some(i) = last {
-            let m = &mut all[i];
-            let mut replaced: Option<Value> = None;
-            if let Some(Value::String(s)) = m.get("content") {
-                replaced = Some(json!([cached(s)]));
-            }
-            match replaced {
-                Some(v) => {
-                    if let Some(o) = m.as_object_mut() {
-                        o.insert("content".into(), v);
-                    }
-                }
-                None => {
-                    if let Some(items) = m.get_mut("content").and_then(|c| c.as_array_mut()) {
-                        if let Some(x) = items.last_mut() {
-                            if let Some(o) = x.as_object_mut() {
-                                if !o.contains_key("cache_control") {
-                                    o.insert("cache_control".into(), json!({ "type": "ephemeral" }));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        obj.insert("messages".into(), Value::Array(all));
-        if let Some(items) = obj.get_mut("tools").and_then(|t| t.as_array_mut()) {
-            for t in items.iter_mut() {
-                if let Some(o) = t.as_object_mut() {
-                    o.remove("cache_control");
-                }
-            }
-        }
-        let mut meta: Map<String, Value> = match obj.get("metadata") {
-            Some(Value::Object(m)) => m.clone(),
-            _ => Map::new(),
-        };
-        meta.insert("user_id".into(), Value::String(user_id_of(device, session)));
-        obj.insert("metadata".into(), Value::Object(meta));
-    }
+    dress_value(&mut b, site, device, session);
     serde_json::to_string(&b).unwrap_or_else(|_| text.to_string())
+}
+
+/// marked_value 原地给 coding plan 请求补上 metadata.user_id。
+pub fn marked_value(b: &mut Value, device: &str, session: &str) {
+    if device.is_empty() {
+        return;
+    }
+    let obj = match b.as_object_mut() {
+        Some(o) => o,
+        None => return,
+    };
+    if !obj.get("messages").map(|m| m.is_array()).unwrap_or(false) {
+        return;
+    }
+    let mut meta: Map<String, Value> = match obj.get("metadata") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    if meta
+        .get("user_id")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    meta.insert("user_id".into(), Value::String(user_id_of(device, session)));
+    obj.insert("metadata".into(), Value::Object(meta));
 }
 
 /// marked 是给 coding plan 用的：那些端点不需要整套 dress，但需要设备，
@@ -324,29 +359,7 @@ pub fn marked(text: &str, device: &str, session: &str) -> String {
         Ok(v) => v,
         Err(_) => return text.to_string(),
     };
-    {
-        let obj = match b.as_object_mut() {
-            Some(o) => o,
-            None => return text.to_string(),
-        };
-        if !obj.get("messages").map(|m| m.is_array()).unwrap_or(false) {
-            return text.to_string();
-        }
-        let mut meta: Map<String, Value> = match obj.get("metadata") {
-            Some(Value::Object(m)) => m.clone(),
-            _ => Map::new(),
-        };
-        if meta
-            .get("user_id")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        {
-            return text.to_string();
-        }
-        meta.insert("user_id".into(), Value::String(user_id_of(device, session)));
-        obj.insert("metadata".into(), Value::Object(meta));
-    }
+    marked_value(&mut b, device, session);
     serde_json::to_string(&b).unwrap_or_else(|_| text.to_string())
 }
 

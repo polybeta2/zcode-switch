@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -26,7 +27,8 @@ use crate::gateway::translate;
 use crate::gateway::upstream;
 use crate::store::Paths;
 
-const CAP: usize = 1024 * 1024;
+const ERR_CAP: usize = 1024 * 1024;
+const OK_CAP: usize = 16 * 1024 * 1024;
 
 pub struct Ctx {
     pub paths: Paths,
@@ -40,12 +42,13 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(paths: Paths, pool: Arc<Pool>, token: String, include_live: bool) -> Arc<Self> {
+        let app_version = crate::quota::zcode_app_version_for(&paths.home);
         Arc::new(Self {
             paths,
             pool,
             token,
             default_max_tokens: 16_384,
-            app_version: dress::APP_VERSION.to_string(),
+            app_version,
             include_live,
             cache: Mutex::new(None),
         })
@@ -73,6 +76,26 @@ impl Ctx {
     }
 }
 
+async fn cors(req: Request, next: Next) -> Response {
+    let mut resp = if req.method() == Method::OPTIONS {
+        Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
+    } else {
+        next.run(req).await
+    };
+    let h = resp.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        "Authorization, Content-Type, X-Api-Key, anthropic-version".parse().unwrap(),
+    );
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, "86400".parse().unwrap());
+    resp
+}
+
 pub fn router(ctx: Arc<Ctx>) -> Router {
     Router::new()
         .route("/", get(root))
@@ -83,6 +106,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(messages))
         .fallback(not_found)
+        .layer(middleware::from_fn(cors))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(ctx)
 }
@@ -121,6 +145,10 @@ fn authorized(ctx: &Ctx, headers: &HeaderMap) -> bool {
 
 fn classify(status: u16, text: &str) -> &'static str {
     let low = text.to_ascii_lowercase();
+    // 账号级封禁（如 405 "Your account has been suspended..."）只停该账号并继续换号，不能按 IP 级 edge 封锁全池
+    if low.contains("account has been suspended") || low.contains("suspended") {
+        return "suspended";
+    }
     if status == 405 || low.contains("aliyun") || low.contains("has been blocked") {
         return "edge";
     }
@@ -134,7 +162,7 @@ fn classify(status: u16, text: &str) -> &'static str {
         Some(1113) | Some(1005) => return "spent",
         Some(3012) => return "risk",
         Some(1302) | Some(1303) | Some(3002) => return "rate",
-        Some(c) if c != 0 => return if status >= 400 { "other" } else { "other" },
+        Some(c) if c != 0 => return if status == 400 { "bad_request" } else { "other" },
         _ => {}
     }
     if status == 429 {
@@ -142,6 +170,9 @@ fn classify(status: u16, text: &str) -> &'static str {
     }
     if status == 401 || status == 403 {
         return "auth";
+    }
+    if status == 400 {
+        return "bad_request";
     }
     if status >= 400 {
         return "other";
@@ -153,9 +184,10 @@ fn status_for(kind: &str) -> StatusCode {
     match kind {
         "spent" => StatusCode::PAYMENT_REQUIRED,
         "busy" | "rate" | "congested" => StatusCode::TOO_MANY_REQUESTS,
-        "risk" => StatusCode::FORBIDDEN,
+        "risk" | "suspended" => StatusCode::FORBIDDEN,
         "edge" => StatusCode::SERVICE_UNAVAILABLE,
         "auth" => StatusCode::UNAUTHORIZED,
+        "bad_request" => StatusCode::BAD_REQUEST,
         "timeout" => StatusCode::GATEWAY_TIMEOUT,
         "none" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
@@ -198,7 +230,14 @@ async fn root(State(ctx): State<Arc<Ctx>>) -> Response {
     .into_response()
 }
 
-async fn healthz(State(ctx): State<Arc<Ctx>>) -> Response {
+async fn healthz(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx, &headers) {
+        return axum::Json(json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
+        .into_response();
+    }
     let targets = ctx.targets();
     let snap: HashMap<String, (usize, usize, Option<Duration>)> = ctx
         .pool
@@ -330,15 +369,42 @@ async fn turn(ctx: &Arc<Ctx>, req: Value, speak_openai: bool) -> Response {
     let mut last: (&'static str, String) = ("none", "no account answered".to_string());
     let mut attempt = 0usize;
     let mut busy_round = 0usize;
+    let mut last_wait_log: Option<Instant> = None;
 
     while attempt < 32 && Instant::now() < deadline {
         let mut exclude: HashSet<String> = dead.clone();
         exclude.extend(broken.iter().cloned());
+        if serving.iter().all(|t| exclude.contains(&t.key)) {
+            if ctx.pool.pending(&serving, &dead) == 0 {
+                break;
+            }
+            let wait = ctx
+                .pool
+                .opts
+                .busy_waits
+                .get(busy_round.min(ctx.pool.opts.busy_waits.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(1_000);
+            busy_round += 1;
+            if busy_round > 3 {
+                break;
+            }
+            broken.clear();
+            ctx.pool.wait(Duration::from_millis(wait)).await;
+            continue;
+        }
+        // 在 acquire 之前注册并启用 notified，防止解锁与 wait 之间发生漏唤醒
+        let notified = ctx.pool.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let pick = match ctx.pool.acquire(&serving, &exclude) {
             Ready::Lease(l) => l,
             Ready::Wait(d) => {
-                crate::flowlog::log("gateway", "wait", &format!("{}ms attempt={attempt}", d.as_millis()));
-                ctx.pool.wait(d).await;
+                if last_wait_log.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+                    crate::flowlog::log("gateway", "wait", &format!("{}ms attempt={attempt}", d.as_millis()));
+                    last_wait_log = Some(Instant::now());
+                }
+                ctx.pool.wait_notified(notified, d).await;
                 continue;
             }
             Ready::Rest(reason) => {
@@ -346,6 +412,7 @@ async fn turn(ctx: &Arc<Ctx>, req: Value, speak_openai: bool) -> Response {
                 break;
             }
         };
+        let started_at = pick.started_at();
         let target = match serving.iter().find(|t| t.key == pick.key()) {
             Some(t) => t.clone(),
             None => {
@@ -356,16 +423,19 @@ async fn turn(ctx: &Arc<Ctx>, req: Value, speak_openai: bool) -> Response {
         attempt += 1;
         let t0 = Instant::now();
         let who = target.label.clone();
-        let (resp, spelling) = match open_once(&req, &want, &target, &ctx.app_version).await {
+        let (resp, _spelling) = match open_once(&req, &want, &target, &ctx.app_version).await {
             Ok(v) => v,
             Err((kind, message)) => {
-                ctx.pool.note(&target.key, kind);
+                ctx.pool.note_lease(&target.key, kind, started_at);
                 crate::flowlog::log("gateway", "send-fail", &format!("{who} {kind} {}ms {message}", t0.elapsed().as_millis()));
                 last = (kind, message);
                 if kind == "timeout" || kind == "net" {
                     dead.insert(target.key.clone());
                 }
                 drop(pick);
+                if ctx.pool.pending(&serving, &dead) == 0 {
+                    break;
+                }
                 continue;
             }
         };
@@ -379,62 +449,83 @@ async fn turn(ctx: &Arc<Ctx>, req: Value, speak_openai: bool) -> Response {
 
         if status == 200 && stream && streamed {
             let tr = if speak_openai {
-                Some(translate::StreamTranslator::new(&spelling, None, translate::now_secs()))
+                Some(translate::StreamTranslator::new(&want, None, translate::now_secs()))
             } else {
                 None
             };
             // 空着收尾也算断流：客户端一个字节都还没收到，换账号它看不见。
-            let rolled = match preroll(resp, tr).await {
-                Ok(head) if head.carried_payload() => Ok(head),
-                Ok(_) => Err("the vendor closed the stream before any content".to_string()),
-                Err(e) => Err(e),
-            };
-            match rolled {
+            match preroll(resp, tr).await {
                 Ok(head) => {
-                    ctx.pool.note(&target.key, "ok");
+                    ctx.pool.note_lease(&target.key, "ok", started_at);
                     return stream_of(head, &target, pick);
                 }
-                Err(why) => {
+                Err(PrerollErr::Upstream(raw_err)) => {
+                    let kind = classify(200, &raw_err);
+                    let message = upstream::message_of(&raw_err);
+                    ctx.pool.note_lease(&target.key, kind, started_at);
+                    crate::flowlog::log("gateway", "try", &format!("{who} sse-err {kind} {}ms {message}", t0.elapsed().as_millis()));
+                    drop(pick);
+                    if kind == "bad_request" {
+                        return fail_kind("bad_request", &message);
+                    }
+                    last = (kind, message);
+                    match kind {
+                        "busy" | "rate" => {
+                            let avail = serving.iter().filter(|t| !dead.contains(&t.key) && !broken.contains(&t.key)).count();
+                            if avail <= 1 {
+                                let wait = ctx
+                                    .pool
+                                    .opts
+                                    .busy_waits
+                                    .get(busy_round.min(ctx.pool.opts.busy_waits.len().saturating_sub(1)))
+                                    .copied()
+                                    .unwrap_or(1_000);
+                                busy_round += 1;
+                                ctx.pool.wait(Duration::from_millis(wait)).await;
+                            }
+                        }
+                        "congested" => {}
+                        "spent" => {
+                            saw_spent = true;
+                            dead.insert(target.key.clone());
+                        }
+                        _ => {
+                            dead.insert(target.key.clone());
+                        }
+                    }
+                    if ctx.pool.pending(&serving, &dead) == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(PrerollErr::Broken(why)) => {
                     // 一个字节都还没交给客户端：换账号重来，它那边什么都看不见。
-                    ctx.pool.note(&target.key, "broken");
+                    ctx.pool.note_lease(&target.key, "broken", started_at);
                     crate::flowlog::log("gateway", "broken", &format!("{who} {why} {}ms", t0.elapsed().as_millis()));
                     last = ("broken", why);
                     broken.insert(target.key.clone());
                     drop(pick);
-                    // 全都断过一遍？等一会儿把名单清掉再来一遍，直到排队的期限用完。
-                    // 这就是「静默重试」：客户端只会觉得这一轮慢。
-                    if serving.iter().all(|t| dead.contains(&t.key) || broken.contains(&t.key)) {
-                        let wait = ctx
-                            .pool
-                            .opts
-                            .busy_waits
-                            .get(busy_round.min(ctx.pool.opts.busy_waits.len().saturating_sub(1)))
-                            .copied()
-                            .unwrap_or(1_000);
-                        busy_round += 1;
-                        if busy_round > 3 || ctx.pool.pending(&serving, &dead) == 0 {
-                            break;
-                        }
-                        broken.clear();
-                        ctx.pool.wait(Duration::from_millis(wait)).await;
-                    }
                     continue;
                 }
             }
         }
-        let reply = match upstream::read_text(resp, CAP).await {
+        let cap = if status == 200 { OK_CAP } else { ERR_CAP };
+        let reply = match upstream::read_text(resp, cap).await {
             Ok(r) => r,
             Err(e) => {
                 let kind = upstream::kind_of(&e);
-                ctx.pool.note(&target.key, kind);
+                ctx.pool.note_lease(&target.key, kind, started_at);
                 last = (kind, format!("{e}"));
                 dead.insert(target.key.clone());
                 drop(pick);
+                if ctx.pool.pending(&serving, &dead) == 0 {
+                    break;
+                }
                 continue;
             }
         };
         let kind = classify(status, &reply.text);
-        ctx.pool.note(&target.key, kind);
+        ctx.pool.note_lease(&target.key, kind, started_at);
         crate::flowlog::log("gateway", "try", &format!("{who} http{status} {kind} {}ms {}", t0.elapsed().as_millis(), upstream::message_of(&reply.text)));
         drop(pick);
 
@@ -470,22 +561,25 @@ async fn turn(ctx: &Arc<Ctx>, req: Value, speak_openai: bool) -> Response {
         }
 
         let message = upstream::message_of(&reply.text);
+        if kind == "bad_request" {
+            return fail_kind("bad_request", &message);
+        }
         last = (kind, message);
         match kind {
             "busy" | "rate" => {
-                // 这个账号没有「用掉」：等一会儿再问它，别把它排除掉
-                let wait = ctx
-                    .pool
-                    .opts
-                    .busy_waits
-                    .get(busy_round.min(ctx.pool.opts.busy_waits.len().saturating_sub(1)))
-                    .copied()
-                    .unwrap_or(1_000);
-                busy_round += 1;
-                if ctx.pool.pending(&serving, &dead) == 0 {
-                    break;
+                // 还有别的可用账号时立刻切换，不要原地死等 1 秒；只剩这一个号时再短暂退避
+                let avail = serving.iter().filter(|t| !dead.contains(&t.key) && !broken.contains(&t.key)).count();
+                if avail <= 1 {
+                    let wait = ctx
+                        .pool
+                        .opts
+                        .busy_waits
+                        .get(busy_round.min(ctx.pool.opts.busy_waits.len().saturating_sub(1)))
+                        .copied()
+                        .unwrap_or(1_000);
+                    busy_round += 1;
+                    ctx.pool.wait(Duration::from_millis(wait)).await;
                 }
-                ctx.pool.wait(Duration::from_millis(wait)).await;
             }
             "congested" => {
                 // 出口 IP 上的并发闸门：pool 已经把整机停了一小会儿，换账号也没用，
@@ -521,20 +615,18 @@ async fn open_once(
     app_version: &str,
 ) -> Result<(reqwest::Response, String), (&'static str, String)> {
     let spelling = model_for(target, want).unwrap_or_else(|| want.to_string());
-    let mut out = req.clone();
-    out["model"] = Value::String(spelling.clone());
-    let text = out.to_string();
+    let mut payload = req.clone();
+    payload["model"] = Value::String(spelling.clone());
 
     // 会话 id 由「账号 + 这一段对话」决定：同一段对话里每一轮都相同，提示词缓存才落得住。
     // 它不参与鉴权，只影响厂商那边的缓存命中。
     let session = dress::session_of(&conversation_seed(req, target), &target.device);
-    let query = dress::query_of(&text, &session);
-    let body = if target.dress {
-        dress::dress(&text, target.site, &target.device, &session)
+    let query = dress::query_of_value(&payload, &session);
+    if target.dress {
+        dress::dress_value(&mut payload, target.site, &target.device, &session);
     } else {
-        dress::marked(&text, &target.device, &session)
-    };
-    let payload: Value = serde_json::from_str(&body).unwrap_or(out);
+        dress::marked_value(&mut payload, &target.device, &session);
+    }
     let headers = if target.plan == "start" {
         dress::start_headers(&target.key, &session, &query, app_version)
     } else {
@@ -612,48 +704,83 @@ struct Head {
     finished: bool,
 }
 
-impl Head {
-    /// carried_payload 说这个流的开头里有没有真正的内容。上游 200 之后正文一个字节都
-    /// 没给就收了尾，跟断流是一回事——这时客户端还没收到任何东西，换账号完全来得及。
-    fn carried_payload(&self) -> bool {
-        match self.tr.as_ref() {
-            Some(t) => t.saw_content(),
-            None => !self.prologue.is_empty(),
-        }
-    }
+enum PrerollErr {
+    Upstream(String),
+    Broken(String),
 }
 
-/// preroll 先替客户端把流的开头读下来，读到正文才交出去。
+/// preroll 先替客户端把流的开头读下来，读到正文才交出去（OpenAI 入口和 Anthropic 透传入口均生效）。
 ///
-/// 起因是 start plan：它在智谱那边优先度最低，常见的是 200 之后立刻断流——客户端那边
-/// 显示 "error decoding response body"，一整轮白跑（DSH 里就是这么报的）。只要客户端
-/// 一个字节都还没收到，换账号重来它完全看不见，只会觉得这一轮慢一点。
-async fn preroll(mut resp: reqwest::Response, mut tr: Option<translate::StreamTranslator>) -> Result<Head, String> {
+/// 起因是 start plan：它在智谱那边优先度最低，常见的是 200 之后立刻断流或发空流——
+/// 只要客户端一个字节都还没收到，换账号重来它完全看不见，只会觉得这一轮慢一点。
+async fn preroll(
+    mut resp: reqwest::Response,
+    mut tr: Option<translate::StreamTranslator>,
+) -> Result<Head, PrerollErr> {
     let mut prologue: Vec<u8> = Vec::new();
+    let mut probe = translate::SseProbe::default();
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => match tr.as_mut() {
                 Some(t) => {
-                    prologue.extend_from_slice(t.feed(&String::from_utf8_lossy(&chunk)).as_bytes());
+                    prologue.extend_from_slice(t.feed_bytes(&chunk).as_bytes());
+                    if let Some(err) = t.take_error() {
+                        if !t.saw_content() {
+                            return Err(PrerollErr::Upstream(err));
+                        }
+                    }
                     // 第一段正文（文字、思考或工具参数）到了就算接上了：再往后换账号
                     // 已经来不及——客户端那边已经有东西了。
                     if t.saw_content() {
                         return Ok(Head { prologue, resp, tr, finished: false });
                     }
                 }
-                // Anthropic 入口是原样透传：第一批字节到了就算接上了
+                // Anthropic 入口原样保留原始字节，但同样等到真实正文/工具调用才放行
                 None => {
                     prologue.extend_from_slice(&chunk);
-                    return Ok(Head { prologue, resp, tr, finished: false });
+                    probe.feed_bytes(&chunk);
+                    if let Some(err) = probe.take_error() {
+                        if !probe.saw_content() {
+                            return Err(PrerollErr::Upstream(err));
+                        }
+                    }
+                    if probe.saw_content() {
+                        return Ok(Head { prologue, resp, tr, finished: false });
+                    }
                 }
             },
             Ok(None) => {
-                if let Some(t) = tr.as_mut() {
-                    prologue.extend_from_slice(t.finish().as_bytes());
+                match tr.as_mut() {
+                    Some(t) => {
+                        prologue.extend_from_slice(t.finish().as_bytes());
+                        if let Some(err) = t.take_error() {
+                            if !t.saw_content() {
+                                return Err(PrerollErr::Upstream(err));
+                            }
+                        }
+                        if !t.saw_content() {
+                            return Err(PrerollErr::Broken(
+                                "the vendor closed the stream before any content".to_string(),
+                            ));
+                        }
+                    }
+                    None => {
+                        probe.finish();
+                        if let Some(err) = probe.take_error() {
+                            if !probe.saw_content() {
+                                return Err(PrerollErr::Upstream(err));
+                            }
+                        }
+                        if !probe.saw_content() {
+                            return Err(PrerollErr::Broken(
+                                "the vendor closed the stream before any content".to_string(),
+                            ));
+                        }
+                    }
                 }
                 return Ok(Head { prologue, resp, tr, finished: true });
             }
-            Err(e) => return Err(format!("{e}")),
+            Err(e) => return Err(PrerollErr::Broken(format!("{e}"))),
         }
     }
 }
@@ -674,13 +801,12 @@ fn stream_of(head: Head, target: &Target, lease: crate::gateway::pool::Lease) ->
         loop {
             match head.resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    let text = String::from_utf8_lossy(&chunk);
-                    let out = match head.tr.as_mut() {
-                        Some(t) => t.feed(&text),
-                        None => text.to_string(),
+                    let out: Vec<u8> = match head.tr.as_mut() {
+                        Some(t) => t.feed_bytes(&chunk).into_bytes(),
+                        None => chunk.to_vec(),
                     };
                     if !out.is_empty() {
-                        return Some((Ok(out.into_bytes()), (head, lease, done)));
+                        return Some((Ok(out), (head, lease, done)));
                     }
                 }
                 Ok(None) => {

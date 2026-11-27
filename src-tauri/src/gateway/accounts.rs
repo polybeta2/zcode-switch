@@ -207,9 +207,10 @@ pub fn load_targets(
             }
         }
     }
-    // 停用的套餐不发：配置里写着 enabled: false 的条目，网关就不该再拿它去花额度。
-    // 以前这个字段只用来排序，于是被停掉的 coding plan 照样吃到真请求，回 1113。
-    all.retain(|t| t.enabled);
+    // 停用的 coding / api 套餐不发：配置里写着 enabled: false 的条目，网关就不该再拿它去花额度。
+    // Start Plan 例外：账号常在保存后才在 Z·SWITCH 内领取 Start Plan（或保存时正在用第三方中转），
+    // 快照里的 enabled 仍为 false；只要带有可用 JWT 就保留（排序时 enabled: true 仍优先）。
+    all.retain(|t| t.enabled || t.plan == "start");
     if let Some(want) = plans {
         let set: HashSet<&str> = want.iter().map(|s| s.as_str()).collect();
         all.retain(|t| set.contains(t.plan));
@@ -220,13 +221,14 @@ pub fn load_targets(
             .then(y.enabled.cmp(&x.enabled))
             .then_with(|| x.account_name.to_lowercase().cmp(&y.account_name.to_lowercase()))
     });
-    // 一个账号一个目标：同一个登录取的不同名字共享 subject，第一个占位，其余折进去
+    // 一个账号一个目标：同一个登录取的不同名字共享 subject，第一个占位，其余折进去；
+    // 但同一账号下的不同 provider（套餐）各自独立，不能互相吞掉。
     let mut by_identity: Vec<(String, Target)> = Vec::new();
     for t in all {
         let identity = if t.subject.is_empty() {
-            format!("key:{}", t.key)
+            format!("key:{}:{}", t.key, t.provider)
         } else {
-            format!("sub:{}", t.subject)
+            format!("sub:{}:{}", t.subject, t.provider)
         };
         if let Some(first) = by_identity.iter_mut().find(|(k, _)| *k == identity) {
             first.1.aliases.push(t.account_name.clone());

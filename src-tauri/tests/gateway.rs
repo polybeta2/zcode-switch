@@ -1,4 +1,6 @@
 // gateway 的纯逻辑：翻译、穿衣服、座位表。不碰网络，所以跑得快，也不费额度。
+mod support;
+
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use zcode_switch_lib::gateway;
@@ -385,4 +387,168 @@ fn a_broken_stream_rests_the_account_softly_enough_to_retry_it() {
     }
     std::thread::sleep(std::time::Duration::from_millis(60));
     assert!(matches!(pool.acquire(&targets, &none), Ready::Lease(_)), "the account never came back");
+}
+
+#[test]
+fn utf8_multibyte_characters_survive_split_chunks_in_stream_translator() {
+    let mut tr = gateway::translate::StreamTranslator::new("glm-5.3-flash", None, 1_700_000_000);
+    let event = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你好世界🚀\"}}\n\n";
+    let bytes = event.as_bytes();
+    // 故意在中文与 emoji 的多字节中间切开
+    let pos_cn = event.find("好").unwrap() + 1;
+    let pos_emoji = event.find("🚀").unwrap() + 2;
+    let p1 = tr.feed_bytes(&bytes[..pos_cn]);
+    let p2 = tr.feed_bytes(&bytes[pos_cn..pos_emoji]);
+    let p3 = tr.feed_bytes(&bytes[pos_emoji..]);
+    let combined = format!("{p1}{p2}{p3}");
+    assert!(combined.contains("你好世界🚀"), "corrupted utf8: {combined}");
+    assert!(!combined.contains('\u{FFFD}'), "replacement char leaked: {combined}");
+}
+
+#[test]
+fn crlf_sse_events_and_unterminated_trailing_event_are_translated() {
+    let mut tr = gateway::translate::StreamTranslator::new("glm-5.3-flash", None, 1_700_000_000);
+    let crlf_part = "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_crlf\",\"usage\":{\"input_tokens\":4}}}\r\n\r\n\
+                     event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\r\n\r\n";
+    let out1 = tr.feed(crlf_part);
+    assert!(out1.contains("msg_crlf"), "{out1}");
+    assert!(out1.contains("\"content\":\"hi\""), "{out1}");
+    // 末尾没有空行的残留事件必须在 finish() 时被冲刷出来
+    assert_eq!(
+        tr.feed("event: message_delta\r\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":9}}"),
+        ""
+    );
+    let tail = tr.finish();
+    assert!(tail.contains("\"finish_reason\":\"length\""), "{tail}");
+    assert!(tail.contains("\"completion_tokens\":9"), "{tail}");
+}
+
+#[test]
+fn empty_deltas_do_not_mark_stream_as_having_content() {
+    let mut tr = gateway::translate::StreamTranslator::new("GLM-5.3-Flash", None, 1_700_000_000);
+    assert_eq!(
+        tr.feed("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n"),
+        ""
+    );
+    assert_eq!(
+        tr.feed("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}\n\n"),
+        ""
+    );
+    assert!(!tr.saw_content());
+}
+
+#[test]
+fn to_anthropic_supports_max_completion_tokens_merges_same_role_and_sanitizes_non_object_args() {
+    let body = json!({
+        "model": "glm-5.3-flash",
+        "max_completion_tokens": 512,
+        "messages": [
+            { "role": "user", "content": "first" },
+            { "role": "user", "content": "second" },
+            { "role": "assistant", "content": "let me check" },
+            { "role": "assistant", "content": null, "tool_calls": [
+                { "id": "c1", "type": "function", "function": { "name": "ping", "arguments": "null" } }
+            ]}
+        ]
+    });
+    let (req, warn) = gateway::translate::to_anthropic(&body, 4096).expect("translates");
+    assert_eq!(req["max_tokens"], 512);
+    assert!(warn.iter().any(|w| w.contains("not a JSON object")), "{warn:?}");
+    let msgs = req["messages"].as_array().unwrap();
+    // 连续两条 user 和连续两条 assistant 都被合并，最终严格交替为 2 轮
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[0]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(msgs[1]["role"], "assistant");
+    let a_blocks = msgs[1]["content"].as_array().unwrap();
+    assert_eq!(a_blocks.len(), 2);
+    assert_eq!(a_blocks[1]["type"], "tool_use");
+    assert_eq!(a_blocks[1]["input"], json!({}));
+}
+
+#[test]
+fn dress_value_matches_dress_output() {
+    let input = json!({
+        "model": "GLM-5.3-Flash",
+        "max_tokens": 32,
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let expected = gateway::dress::dress(&input.to_string(), "zai", "device-1", "session-1");
+    let mut actual = input;
+    gateway::dress::dress_value(&mut actual, "zai", "device-1", "session-1");
+    assert_eq!(actual, serde_json::from_str::<Value>(&expected).unwrap());
+}
+
+#[test]
+fn same_subject_different_providers_are_not_deduplicated() {
+    let home = support::TempHome::new("gw-acct-dedup");
+    let dir = home.path().join(".zcode-switch").join("accounts");
+    std::fs::create_dir_all(&dir).unwrap();
+    // base64url({"sub":"user-123"}) = eyJzdWIiOiJ1c2VyLTEyMyJ9
+    let jwt1 = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyLTEyMyJ9.sig-00000000000000000001";
+    let jwt2 = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyLTEyMyJ9.sig-00000000000000000002";
+    let write = |id: &str, name: &str, provider: &str, key: &str| {
+        let acc = json!({
+            "id": id,
+            "name": name,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "hash": "h",
+            "credentials": {},
+            "config": {
+                "provider": {
+                    provider: { "options": { "apiKey": key, "baseURL": "https://example.invalid" } }
+                }
+            },
+            "virtual_device_mid": "dev-1"
+        });
+        std::fs::write(dir.join(format!("{id}.json")), acc.to_string()).unwrap();
+    };
+    write("a1", "Main", "builtin:zai-start-plan", jwt1);
+    write("a2", "DupMain", "builtin:zai-start-plan", jwt2);
+    write("a3", "MainBigmodel", "builtin:bigmodel-start-plan", jwt2);
+
+    let paths = gateway::paths_for_tests(home.path().to_path_buf());
+    let targets = gateway::accounts::load_targets(&paths, false, None, None);
+    // 同一 provider + 同一 sub（按名称排序 DupMain 在前）去重成 1 个并保留 alias；
+    // 不同 provider（zai-start-plan 与 bigmodel-start-plan）必须保留 2 个。
+    assert_eq!(targets.len(), 2, "got {targets:?}");
+    let zai = targets.iter().find(|t| t.provider == "builtin:zai-start-plan").unwrap();
+    assert_eq!(zai.account_name, "DupMain");
+    assert_eq!(zai.aliases, vec!["Main".to_string()]);
+    assert!(targets.iter().any(|t| t.provider == "builtin:bigmodel-start-plan"));
+}
+
+#[test]
+fn disabled_start_plan_is_kept_after_enabled_while_disabled_coding_plan_is_dropped() {
+    let home = support::TempHome::new("gw-enabled-filter");
+    let dir = home.path().join(".zcode-switch").join("accounts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let acc = json!({
+        "id": "a1",
+        "name": "ClaimedLater",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "hash": "h",
+        "credentials": {},
+        "config": {
+            "provider": {
+                "builtin:zai-start-plan": {
+                    "enabled": false,
+                    "options": { "apiKey": "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1MSJ9.sig-00000000000000000001" }
+                },
+                "builtin:zai-coding-plan": {
+                    "enabled": false,
+                    "options": { "apiKey": "coding-key-00000000000000000000000000000" }
+                }
+            }
+        },
+        "virtual_device_mid": "dev-1"
+    });
+    std::fs::write(dir.join("a1.json"), acc.to_string()).unwrap();
+
+    let paths = gateway::paths_for_tests(home.path().to_path_buf());
+    let targets = gateway::accounts::load_targets(&paths, false, None, None);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].plan, "start");
 }

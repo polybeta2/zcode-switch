@@ -173,28 +173,28 @@ const actions = {
       render();
       toast(on ? t("s.gatewayOn") : t("s.gatewayOff"), "ok", gateway.base || "");
     } catch (e) {
-      toast(t("s.gatewayToggle"), "bad", String(e));
+      toast(t("s.gatewayToggle"), "err", stripErr(e));
     } finally {
       busy = false;
     }
   },
 
-  // 「允许 WSL / 局域网访问」：网关在跑就按新地址重开一次（后端 start() 见到已在跑会直接返回旧状态，所以先 stop）；
-  // 没跑就只记这个选择，等下一次开 GATEWAY 时一起生效。
+  // 「允许 WSL / 局域网访问」：无论网关是否在跑，后端都会校验并持久化 host；
+  // 若正在运行，则优雅重启到新地址；失败时从后端重新对齐状态，避免前端假显示。
   async toggleLan() {
     if (busy) return;
     busy = true;
     try {
       const next = !lanOpen;
-      if (gateway && gateway.running) {
-        await invoke("gateway_stop");
-        gateway = await invoke("gateway_start", { port: null, host: next ? "0.0.0.0" : "127.0.0.1" });
-      }
-      lanOpen = next;
+      gateway = await invoke("gateway_set_host", { host: next ? "0.0.0.0" : "127.0.0.1" });
+      lanOpen = !!gateway && !LOCAL_HOSTS.includes(gateway.host || "");
       render();
-      toast(next ? t("s.gatewayLanOn") : t("s.gatewayLanOff"), "ok", (gateway && gateway.base) || "");
+      toast(lanOpen ? t("s.gatewayLanOn") : t("s.gatewayLanOff"), "ok", (gateway && gateway.base) || "");
     } catch (e) {
-      toast(t("s.gatewayLan"), "bad", stripErr(e));
+      gateway = await invoke("gateway_status").catch(() => gateway);
+      lanOpen = !!gateway && !LOCAL_HOSTS.includes(gateway.host || "");
+      render();
+      toast(t("s.gatewayLan"), "err", stripErr(e));
     } finally {
       busy = false;
     }
@@ -225,7 +225,7 @@ const actions = {
       await navigator.clipboard.writeText(text);
       toast(t("s.gatewayCopied"), "ok", text);
     } catch (e) {
-      toast(t("s.gatewayCopy"), "bad", String(e));
+      toast(t("s.gatewayCopy"), "err", String(e));
     }
   },
 
@@ -236,7 +236,7 @@ const actions = {
       await navigator.clipboard.writeText(text);
       toast(t("s.gatewayCopiedToken"), "ok", "");
     } catch (e) {
-      toast(t("s.gatewayCopyToken"), "bad", String(e));
+      toast(t("s.gatewayCopyToken"), "err", String(e));
     }
   },
 };
